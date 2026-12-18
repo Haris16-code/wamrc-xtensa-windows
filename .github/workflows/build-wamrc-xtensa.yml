@@ -28,12 +28,21 @@ jobs:
       - name: Build Xtensa LLVM + wamrc.exe
         shell: pwsh
         run: |
-          cd wasm-micro-runtime/wamr-compiler
-          git clone --depth 1 https://github.com/espressif/llvm-project.git
-          mkdir llvm-project/build
-          cd llvm-project/build
-          cmake ../llvm -G Ninja `
+          $ErrorActionPreference = "Stop"
+
+          $wamrCompiler = (Resolve-Path "wasm-micro-runtime/wamr-compiler").Path
+          $llvmSrc = "$wamrCompiler/llvm-project"
+          $llvmBuild = "$wamrCompiler/llvm-build"
+          $llvmInstall = "$wamrCompiler/llvm-install"
+
+          # 1. Build & install Espressif's Xtensa LLVM
+          git clone --depth 1 https://github.com/espressif/llvm-project.git $llvmSrc
+          New-Item -ItemType Directory -Force -Path $llvmBuild | Out-Null
+          Push-Location $llvmBuild
+
+          cmake "$llvmSrc/llvm" -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_INSTALL_PREFIX="$($llvmInstall -replace '\\', '/')" `
             -DLLVM_TARGETS_TO_BUILD="Xtensa" `
             -DLLVM_ENABLE_ASSERTIONS=OFF `
             -DLLVM_INCLUDE_EXAMPLES=OFF `
@@ -41,16 +50,37 @@ jobs:
             -DLLVM_INCLUDE_DOCS=OFF `
             -DLLVM_BUILD_TOOLS=OFF `
             -DLLVM_PARALLEL_LINK_JOBS=1
-          cmake --build . --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          cd ../..
-          mkdir build
-          cd build
-          cmake .. -G Ninja `
+          cmake --build . --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          cmake --install . --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Pop-Location
+
+          # 2. Confirm LLVMConfig.cmake exists
+          $llvmDir = ("$llvmInstall/lib/cmake/llvm" -replace '\\', '/')
+          if (-not (Test-Path "$llvmDir/LLVMConfig.cmake")) {
+            Write-Error "LLVMConfig.cmake not found in $llvmDir"
+            exit 1
+          }
+
+          # 3. Build wamrc.exe
+          $wamrcBuild = "$wamrCompiler/build"
+          New-Item -ItemType Directory -Force -Path $wamrcBuild | Out-Null
+          Push-Location $wamrcBuild
+
+          cmake $wamrCompiler -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
             -DWAMR_BUILD_WITH_CUSTOM_LLVM=1 `
-            -DLLVM_DIR="$PWD/../llvm-project/build/lib/cmake/llvm"
+            -DLLVM_DIR="$llvmDir"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
           cmake --build . --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Pop-Location
+
 
       - name: Extract Version & Metadata
         id: meta
