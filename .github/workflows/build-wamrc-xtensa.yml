@@ -39,14 +39,14 @@ jobs:
 
           Write-Host "Checking branch/tag '$llvmBranch' on espressif/llvm-project..."
           $refCheck = git ls-remote --heads --tags https://github.com/espressif/llvm-project.git "$llvmBranch"
-          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($refCheck)) {
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace(($refCheck -join "`n"))) {
             Write-Host "Branch '$llvmBranch' not found. Available xtensa_release refs:"
             git ls-remote --heads --tags https://github.com/espressif/llvm-project.git "xtensa_release_*"
             exit 1
           }
 
           Write-Host "Using espressif/llvm-project ref: $llvmBranch"
-          "branch=$llvmBranch" \vert{} Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "branch=$llvmBranch" -Encoding utf8
 
       - name: Restore Cached Xtensa LLVM
         id: llvm-cache
@@ -60,8 +60,13 @@ jobs:
         with:
           arch: x64
 
-      - name: Install Ninja
-        run: choco install ninja -y --no-progress
+      - name: Ensure Ninja is installed
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install ninja -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
       - name: Build & Install Xtensa LLVM
         if: steps.llvm-cache.outputs.cache-hit != 'true'
@@ -70,36 +75,40 @@ jobs:
           $ErrorActionPreference = "Stop"
 
           $llvmBranch = "${{ steps.llvm-ref.outputs.branch }}"
-          $llvmSrc = Join-Path$env:GITHUB_WORKSPACE "llvm-project"
-          $llvmBuild = Join-Path$env:GITHUB_WORKSPACE "llvm-build"
-          $llvmInstall = Join-Path$env:GITHUB_WORKSPACE "llvm-install"
+          $llvmSrc = Join-Path $env:GITHUB_WORKSPACE "llvm-project"
+          $llvmBuild = Join-Path $env:GITHUB_WORKSPACE "llvm-build"
+          $llvmInstall = Join-Path $env:GITHUB_WORKSPACE "llvm-install"
 
           git clone --depth 1 --single-branch --branch "$llvmBranch" https://github.com/espressif/llvm-project.git "$llvmSrc"
-          if ($LASTEXITCODE -ne 0) { exit$LASTEXITCODE }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          New-Item -ItemType Directory -Force -Path $llvmBuild | Out-Null
+          [void](New-Item -ItemType Directory -Force -Path $llvmBuild)
           Push-Location $llvmBuild
 
-          cmake "$llvmSrc/llvm" -G Ninja `
-            -DCMAKE_BUILD_TYPE=Release `
-            -DCMAKE_INSTALL_PREFIX="$($llvmInstall -replace '\\', '/')" `
-            -DLLVM_TARGETS_TO_BUILD="X86" `
-            -DLLVM_EXPERIMENTAL_TARGETS_TO_BUILD="Xtensa" `
-            -DLLVM_ENABLE_ASSERTIONS=OFF `
-            -DLLVM_INCLUDE_EXAMPLES=OFF `
-            -DLLVM_INCLUDE_TESTS=OFF `
-            -DLLVM_INCLUDE_DOCS=OFF `
-            -DLLVM_INCLUDE_BENCHMARKS=OFF `
-            -DLLVM_BUILD_TOOLS=OFF `
-            -DLLVM_BUILD_UTILS=OFF `
-            -DLLVM_PARALLEL_LINK_JOBS=1
-          if ($LASTEXITCODE -ne 0) { exit$LASTEXITCODE }
+          $llvmCmakeArgs = @(
+            "$llvmSrc/llvm"
+            "-G", "Ninja"
+            "-DCMAKE_BUILD_TYPE=Release"
+            "-DCMAKE_INSTALL_PREFIX=$($llvmInstall -replace '\\', '/')"
+            "-DLLVM_TARGETS_TO_BUILD=X86"
+            "-DLLVM_EXPERIMENTAL_TARGETS_TO_BUILD=Xtensa"
+            "-DLLVM_ENABLE_ASSERTIONS=OFF"
+            "-DLLVM_INCLUDE_EXAMPLES=OFF"
+            "-DLLVM_INCLUDE_TESTS=OFF"
+            "-DLLVM_INCLUDE_DOCS=OFF"
+            "-DLLVM_INCLUDE_BENCHMARKS=OFF"
+            "-DLLVM_BUILD_TOOLS=OFF"
+            "-DLLVM_BUILD_UTILS=OFF"
+            "-DLLVM_PARALLEL_LINK_JOBS=1"
+          )
+          cmake @llvmCmakeArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           cmake --build . --config Release
-          if ($LASTEXITCODE -ne 0) { exit$LASTEXITCODE }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           cmake --install . --config Release
-          if ($LASTEXITCODE -ne 0) { exit$LASTEXITCODE }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Pop-Location
 
           $llvmDir = ("$llvmInstall/lib/cmake/llvm" -replace '\\', '/')
@@ -121,20 +130,24 @@ jobs:
           $ErrorActionPreference = "Stop"
 
           $wamrCompiler = (Resolve-Path "wasm-micro-runtime/wamr-compiler").Path
-          $llvmDir = ("$(Join-Path$env:GITHUB_WORKSPACE 'llvm-install')/lib/cmake/llvm" -replace '\\', '/')
+          $llvmDir = ("$(Join-Path $env:GITHUB_WORKSPACE 'llvm-install')/lib/cmake/llvm" -replace '\\', '/')
           if (-not (Test-Path "$llvmDir/LLVMConfig.cmake")) {
             Write-Error "LLVMConfig.cmake not found in $llvmDir"
             exit 1
           }
 
           $wamrcBuild = "$wamrCompiler/build"
-          New-Item -ItemType Directory -Force -Path $wamrcBuild | Out-Null
+          [void](New-Item -ItemType Directory -Force -Path $wamrcBuild)
           Push-Location $wamrcBuild
 
-          cmake "$wamrCompiler" -G Ninja `
-            -DCMAKE_BUILD_TYPE=Release `
-            -DWAMR_BUILD_WITH_CUSTOM_LLVM=1 `
-            -DLLVM_DIR="$llvmDir"
+          $wamrcCmakeArgs = @(
+            "$wamrCompiler"
+            "-G", "Ninja"
+            "-DCMAKE_BUILD_TYPE=Release"
+            "-DWAMR_BUILD_WITH_CUSTOM_LLVM=1"
+            "-DLLVM_DIR=$llvmDir"
+          )
+          cmake @wamrcCmakeArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           cmake --build . --config Release
@@ -153,15 +166,14 @@ jobs:
             exit 1
           }
 
-          $rawVersion = (& $exe --version 2>&1 | Out-String).Trim()
+          $rawVersion = ((& $exe --version 2>&1) -join "`n").Trim()
           if ($rawVersion -match '(\d+\.\d+\.\d+)') {
-            $ver = $matches[1]
+            $ver =$matches[1]
           } else {
             $ver = ($rawVersion -replace '^wamrc\s+', '').Trim()
           }
 
-          $targets = (& $exe --target=help 2>&1 | Out-String).Trim()
-          Write-Host "Supported targets:`n$targets"
+          $targets = ((& $exe --target=help 2>&1) -join "`n").Trim() Write-Host "Supported targets:`n$targets"
           if ($targets -notmatch '(?i)xtensa') {
             Write-Error "xtensa target missing from wamrc.exe --target=help output!"
             exit 1
@@ -169,29 +181,29 @@ jobs:
 
           $sha256 = (Get-FileHash -Path$exe -Algorithm SHA256).Hash
 
-          "version=$ver" \vert{} Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "tag=v$ver-xtensa" \vert{} Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "sha256=$sha256" \vert{} Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "version=$ver" -Encoding utf8
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "tag=v$ver-xtensa" -Encoding utf8
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "sha256=$sha256" -Encoding utf8
 
-          $notes = @'
-          Prebuilt **Windows (x86_64)** `wamrc.exe` with the **Xtensa LLVM backend** enabled for compiling WebAssembly (`.wasm`) to AOT (`.aot`) for **ESP32 / ESP32-S3**.
-
-          ### Build Info
-          - **WAMR / wamrc Version:** `__VER__` (`__RAW_VER__`)
-          - **LLVM Branch:** `__LLVM_BRANCH__`
-          - **Targets:** `xtensa` (plus `x86_64`)
-          - **SHA-256:** `__SHA256__`
-
-          ### Usage
-          ```powershell
-          wamrc.exe --target=xtensa --target-abi=ilp32 -o app.aot app.wasm
-          ```
-
-          ### Supported Targets (`--target=help`)
-          ```text
-          __TARGETS__
-          ```
-          '@
+          $notes = (@(
+            'Prebuilt **Windows (x86_64)** `wamrc.exe` with the **Xtensa LLVM backend** enabled for compiling WebAssembly (`.wasm`) to AOT (`.aot`) for **ESP32 / ESP32-S3**.'
+            ''
+            '### Build Info'
+            '- **WAMR / wamrc Version:** `__VER__` (`__RAW_VER__`)'
+            '- **LLVM Branch:** `__LLVM_BRANCH__`'
+            '- **Targets:** `xtensa` (plus `x86_64`)'
+            '- **SHA-256:** `__SHA256__`'
+            ''
+            '### Usage'
+            '```powershell'
+            'wamrc.exe --target=xtensa --target-abi=ilp32 -o app.aot app.wasm'
+            '```'
+            ''
+            '### Supported Targets (`--target=help`)'
+            '```text'
+            '__TARGETS__'
+            '```'
+          ) -join "`n")
 
           $notes = $notes.
             Replace('__VER__', $ver).
@@ -200,7 +212,7 @@ jobs:
             Replace('__SHA256__', $sha256).
             Replace('__TARGETS__', $targets)
 
-          $notes | Out-File -FilePath release_notes.md -Encoding utf8
+          Set-Content -Path "release_notes.md" -Value $notes -Encoding utf8
 
       - name: Upload Artifact (backup)
         uses: actions/upload-artifact@v7
