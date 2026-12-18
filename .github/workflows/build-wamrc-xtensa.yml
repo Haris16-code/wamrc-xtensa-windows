@@ -9,18 +9,22 @@ permissions:
 jobs:
   build-windows:
     runs-on: windows-latest
-    timeout-minutes: 180
+    timeout-minutes: 300
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Checkout WAMR
+        shell: pwsh
         run: |
           git clone --depth 1 https://github.com/wasm-micro-runtime/wasm-micro-runtime.git
+          if ($LASTEXITCODE -ne 0) { exit$LASTEXITCODE }
 
       - name: Set up MSVC Developer Environment
-        uses: ilammy/msvc-dev-cmd@v1
+        uses: TheMrMilchmann/setup-msvc-dev@v4
+        with:
+          arch: x64
 
       - name: Install Ninja
         run: choco install ninja -y --no-progress
@@ -37,26 +41,29 @@ jobs:
 
           # 1. Build & install Espressif's Xtensa LLVM
           git clone --depth 1 https://github.com/espressif/llvm-project.git $llvmSrc
+          if ($LASTEXITCODE -ne 0) { exit$LASTEXITCODE }
+
           New-Item -ItemType Directory -Force -Path $llvmBuild | Out-Null
           Push-Location $llvmBuild
 
           cmake "$llvmSrc/llvm" -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_INSTALL_PREFIX="$($llvmInstall -replace '\\', '/')" `
-            -DLLVM_TARGETS_TO_BUILD="Xtensa" `
+            -DLLVM_TARGETS_TO_BUILD="X86" `
+            -DLLVM_EXPERIMENTAL_TARGETS_TO_BUILD="Xtensa" `
             -DLLVM_ENABLE_ASSERTIONS=OFF `
             -DLLVM_INCLUDE_EXAMPLES=OFF `
             -DLLVM_INCLUDE_TESTS=OFF `
             -DLLVM_INCLUDE_DOCS=OFF `
             -DLLVM_BUILD_TOOLS=OFF `
             -DLLVM_PARALLEL_LINK_JOBS=1
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($LASTEXITCODE -ne 0) { exit$LASTEXITCODE }
 
           cmake --build . --config Release
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($LASTEXITCODE -ne 0) { exit$LASTEXITCODE }
 
           cmake --install . --config Release
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($LASTEXITCODE -ne 0) { exit$LASTEXITCODE }
           Pop-Location
 
           # 2. Confirm LLVMConfig.cmake exists
@@ -81,50 +88,71 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Pop-Location
 
-
-      - name: Extract Version & Metadata
+      - name: Verify Xtensa & Extract Metadata
         id: meta
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+
           $exe = "wasm-micro-runtime/wamr-compiler/build/wamrc.exe"
-          $rawVersion = (&$exe --version 2>&1 | Out-String).Trim()
+          if (-not (Test-Path $exe)) {
+            Write-Error "wamrc.exe not found at $exe"
+            exit 1
+          }
+
+          $rawVersion = (& $exe --version 2>&1 | Out-String).Trim()
           if ($rawVersion -match '(\d+\.\d+\.\d+)') {
-            $ver =$matches[1]
+            $ver = $matches[1]
           } else {
             $ver = ($rawVersion -replace '^wamrc\s+', '').Trim()
           }
 
-          $targets = (&$exe --target=help 2>&1 | Out-String).Trim()
+          $targets = (& $exe --target=help 2>&1 | Out-String).Trim()
+          Write-Host "Supported targets:`n$targets"
+          if ($targets -notmatch '(?i)xtensa') {
+            Write-Error "xtensa target missing from wamrc.exe --target=help output!"
+            exit 1
+          }
+
           $sha256 = (Get-FileHash -Path$exe -Algorithm SHA256).Hash
 
           "version=$ver" \vert{} Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "tag=v$ver-xtensa" \vert{} Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "sha256=$sha256" \vert{} Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
-          @"
-          Prebuilt **Windows (x86_64)** ``wamrc.exe`` with the **Xtensa LLVM backend** enabled for compiling WebAssembly (``.wasm``) to AOT (``.aot``) for **ESP32 / ESP32-S3**.
+          $notes = @'
+          Prebuilt **Windows (x86_64)** `wamrc.exe` with the **Xtensa LLVM backend** enabled for compiling WebAssembly (`.wasm`) to AOT (`.aot`) for **ESP32 / ESP32-S3**.
 
           ### Build Info
-          - **WAMR / wamrc Version:** ``$ver`` (``$rawVersion``)
-          - **Target:** ``xtensa`` (``--target=xtensa``)
-          - **SHA-256:** ``$sha256``
+          - **WAMR / wamrc Version:** `__VER__` (`__RAW_VER__`)
+          - **Targets:** `xtensa` (plus `x86_64`)
+          - **SHA-256:** `__SHA256__`
 
           ### Usage
-          ````powershell
+          ```powershell
           wamrc.exe --target=xtensa --target-abi=ilp32 -o app.aot app.wasm
-          ````
+          ```
 
-          ### Supported Targets (``--target=help``)
-          ````text
-          $targets
-          ````
-          "@ | Out-File -FilePath release_notes.md -Encoding utf8
+          ### Supported Targets (`--target=help`)
+          ```text
+          __TARGETS__
+          ```
+          '@
+
+          $notes = $notes.
+            Replace('__VER__', $ver).
+            Replace('__RAW_VER__', $rawVersion).
+            Replace('__SHA256__', $sha256).
+            Replace('__TARGETS__', $targets)
+
+          $notes | Out-File -FilePath release_notes.md -Encoding utf8
 
       - name: Upload Artifact (backup)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: wamrc-${{ steps.meta.outputs.version }}-windows-xtensa
           path: wasm-micro-runtime/wamr-compiler/build/wamrc.exe
+          if-no-files-found: error
 
       - name: Create Draft GitHub Release
         uses: softprops/action-gh-release@v3
