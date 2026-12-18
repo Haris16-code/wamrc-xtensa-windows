@@ -18,8 +18,42 @@ jobs:
       - name: Checkout WAMR
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           git clone --depth 1 https://github.com/wasm-micro-runtime/wasm-micro-runtime.git
           if ($LASTEXITCODE -ne 0) { exit$LASTEXITCODE }
+
+      - name: Resolve Espressif LLVM Branch
+        id: llvm-ref
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $buildPyPath = "wasm-micro-runtime/build-scripts/build_llvm.py"
+          $llvmBranch = "xtensa_release_18.1.2"
+          if (Test-Path $buildPyPath) {
+            $buildPy = Get-Content$buildPyPath -Raw
+            if ($buildPy -match 'xtensa_release_[0-9]+(?:\.[0-9]+)*') {
+              $llvmBranch =$matches[0]
+            }
+          }
+
+          Write-Host "Checking branch/tag '$llvmBranch' on espressif/llvm-project..."
+          $refCheck = git ls-remote --heads --tags https://github.com/espressif/llvm-project.git "$llvmBranch"
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($refCheck)) {
+            Write-Host "Branch '$llvmBranch' not found. Available xtensa_release refs:"
+            git ls-remote --heads --tags https://github.com/espressif/llvm-project.git "xtensa_release_*"
+            exit 1
+          }
+
+          Write-Host "Using espressif/llvm-project ref: $llvmBranch"
+          "branch=$llvmBranch" \vert{} Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Restore Cached Xtensa LLVM
+        id: llvm-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: llvm-install
+          key: llvm-win-x64-xtensa-${{ steps.llvm-ref.outputs.branch }}-v1
 
       - name: Set up MSVC Developer Environment
         uses: TheMrMilchmann/setup-msvc-dev@v4
@@ -29,18 +63,18 @@ jobs:
       - name: Install Ninja
         run: choco install ninja -y --no-progress
 
-      - name: Build Xtensa LLVM + wamrc.exe
+      - name: Build & Install Xtensa LLVM
+        if: steps.llvm-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
 
-          $wamrCompiler = (Resolve-Path "wasm-micro-runtime/wamr-compiler").Path
-          $llvmSrc = "$wamrCompiler/llvm-project"
-          $llvmBuild = "$wamrCompiler/llvm-build"
-          $llvmInstall = "$wamrCompiler/llvm-install"
+          $llvmBranch = "${{ steps.llvm-ref.outputs.branch }}"
+          $llvmSrc = Join-Path$env:GITHUB_WORKSPACE "llvm-project"
+          $llvmBuild = Join-Path$env:GITHUB_WORKSPACE "llvm-build"
+          $llvmInstall = Join-Path$env:GITHUB_WORKSPACE "llvm-install"
 
-          # 1. Build & install Espressif's Xtensa LLVM
-          git clone --depth 1 https://github.com/espressif/llvm-project.git $llvmSrc
+          git clone --depth 1 --single-branch --branch "$llvmBranch" https://github.com/espressif/llvm-project.git "$llvmSrc"
           if ($LASTEXITCODE -ne 0) { exit$LASTEXITCODE }
 
           New-Item -ItemType Directory -Force -Path $llvmBuild | Out-Null
@@ -55,7 +89,9 @@ jobs:
             -DLLVM_INCLUDE_EXAMPLES=OFF `
             -DLLVM_INCLUDE_TESTS=OFF `
             -DLLVM_INCLUDE_DOCS=OFF `
+            -DLLVM_INCLUDE_BENCHMARKS=OFF `
             -DLLVM_BUILD_TOOLS=OFF `
+            -DLLVM_BUILD_UTILS=OFF `
             -DLLVM_PARALLEL_LINK_JOBS=1
           if ($LASTEXITCODE -ne 0) { exit$LASTEXITCODE }
 
@@ -66,19 +102,36 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit$LASTEXITCODE }
           Pop-Location
 
-          # 2. Confirm LLVMConfig.cmake exists
           $llvmDir = ("$llvmInstall/lib/cmake/llvm" -replace '\\', '/')
           if (-not (Test-Path "$llvmDir/LLVMConfig.cmake")) {
             Write-Error "LLVMConfig.cmake not found in $llvmDir"
             exit 1
           }
 
-          # 3. Build wamrc.exe
+      - name: Save Xtensa LLVM Cache
+        if: steps.llvm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: llvm-install
+          key: llvm-win-x64-xtensa-${{ steps.llvm-ref.outputs.branch }}-v1
+
+      - name: Build wamrc.exe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $wamrCompiler = (Resolve-Path "wasm-micro-runtime/wamr-compiler").Path
+          $llvmDir = ("$(Join-Path$env:GITHUB_WORKSPACE 'llvm-install')/lib/cmake/llvm" -replace '\\', '/')
+          if (-not (Test-Path "$llvmDir/LLVMConfig.cmake")) {
+            Write-Error "LLVMConfig.cmake not found in $llvmDir"
+            exit 1
+          }
+
           $wamrcBuild = "$wamrCompiler/build"
           New-Item -ItemType Directory -Force -Path $wamrcBuild | Out-Null
           Push-Location $wamrcBuild
 
-          cmake $wamrCompiler -G Ninja `
+          cmake "$wamrCompiler" -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
             -DWAMR_BUILD_WITH_CUSTOM_LLVM=1 `
             -DLLVM_DIR="$llvmDir"
@@ -125,6 +178,7 @@ jobs:
 
           ### Build Info
           - **WAMR / wamrc Version:** `__VER__` (`__RAW_VER__`)
+          - **LLVM Branch:** `__LLVM_BRANCH__`
           - **Targets:** `xtensa` (plus `x86_64`)
           - **SHA-256:** `__SHA256__`
 
@@ -142,6 +196,7 @@ jobs:
           $notes = $notes.
             Replace('__VER__', $ver).
             Replace('__RAW_VER__', $rawVersion).
+            Replace('__LLVM_BRANCH__', "${{ steps.llvm-ref.outputs.branch }}").
             Replace('__SHA256__', $sha256).
             Replace('__TARGETS__', $targets)
 
