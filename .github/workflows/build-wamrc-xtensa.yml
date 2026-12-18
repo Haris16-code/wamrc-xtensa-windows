@@ -31,9 +31,9 @@ jobs:
           $buildPyPath = "wasm-micro-runtime/build-scripts/build_llvm.py"
           $llvmBranch = "xtensa_release_18.1.2"
           if (Test-Path $buildPyPath) {
-            $buildPy = Get-Content $buildPyPath -Raw
+            $buildPy = Get-Content$buildPyPath -Raw
             if ($buildPy -match 'xtensa_release_[0-9]+(?:\.[0-9]+)*') {
-              $llvmBranch = $matches[0]
+              $llvmBranch =$matches[0]
             }
           }
 
@@ -166,14 +166,20 @@ jobs:
             exit 1
           }
 
-          $rawVersion = ((& $exe --version 2>&1) -join "`n").Trim()
+          $ErrorActionPreference = "Continue"
+          $rawVersionLines = & $exe --version 2>&1
+          $targetLines = & $exe --target=help 2>&1
+          $ErrorActionPreference = "Stop"
+
+          $rawVersion = ($rawVersionLines -join "`n").Trim()
           if ($rawVersion -match '(\d+\.\d+\.\d+)') {
             $ver =$matches[1]
           } else {
-            $ver = ($rawVersion -replace '^wamrc\s+', '').Trim()
+            $ver = ($rawVersion -replace '^wamrc\s+', '' -replace '[^0-9A-Za-z._-]', '').Trim()
+            if ([string]::IsNullOrWhiteSpace($ver)) {$ver = "0.0.0" }
           }
 
-          $targets = ((& $exe --target=help 2>&1) -join "`n").Trim() Write-Host "Supported targets:`n$targets"
+          $targets = ($targetLines -join "`n").Trim() Write-Host "Supported targets:`n$targets"
           if ($targets -notmatch '(?i)xtensa') {
             Write-Error "xtensa target missing from wamrc.exe --target=help output!"
             exit 1
